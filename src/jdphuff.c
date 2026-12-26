@@ -498,6 +498,32 @@ decode_mcu_DC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
  * MCU decoding for AC successive approximation refinement scan.
  */
 
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#define WL_ZIG 1
+/* Convert the nonzero flags to zigzag order. One bit per coefficient. */
+static inline unsigned long long wl_nz(const JCOEF *v)
+{
+  static const unsigned char order[64] = {0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63};
+  const uint8x16_t w = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+  uint8x16x4_t flags;
+  uint8x16_t a,b,c,d;
+  int i;
+  for (i=0; i<4; i++) {
+    int16x8_t x = vld1q_s16(v+16*i), y = vld1q_s16(v+16*i+8);
+    flags.val[i] = vcombine_u8(vmovn_u16(vtstq_s16(x,x)),vmovn_u16(vtstq_s16(y,y)));
+  }
+  a=vandq_u8(vqtbl4q_u8(flags,vld1q_u8(order)),w);
+  b=vandq_u8(vqtbl4q_u8(flags,vld1q_u8(order+16)),w);
+  c=vandq_u8(vqtbl4q_u8(flags,vld1q_u8(order+32)),w);
+  d=vandq_u8(vqtbl4q_u8(flags,vld1q_u8(order+48)),w);
+  a=vpaddq_u8(a,b);
+  c=vpaddq_u8(c,d);
+  a=vpaddq_u8(a,c);
+  return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(a,a)),0);
+}
+#endif
 METHODDEF(boolean)
 decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
 {
@@ -543,6 +569,13 @@ decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
 
     /* initialize coefficient loop counter to start of band */
     k = cinfo->Ss;
+#ifdef WL_ZIG
+    /* k advances monotonically. Newly inserted coefficients are behind it. */
+    unsigned long long nz = wl_nz(*block) & (~0ULL >> (63 - Se))
+                            & (~0ULL << k);
+    int wl_next = nz ? __builtin_ctzll(nz) : 128;
+#endif
+
 
     if (EOBRUN == 0) {
       for (; k <= Se; k++) {
@@ -573,6 +606,29 @@ decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
          * appending correction bits to the nonzeroes.  A correction bit is 1
          * if the absolute value of the coefficient must be increased.
          */
+#ifdef WL_ZIG
+        {
+          /* r counts only zero positions.  Every old nonzero encountered
+           * pushes the insertion position forward by one.  For a ZRL,
+           * r==15 and the enclosing for increment skips zero number 16.
+           * The next old nonzero stays cached across short zero runs. */
+          int target = k + r;
+          while (wl_next <= target) {
+            thiscoef = *block + jpeg_natural_order[wl_next];
+            nz &= nz - 1;
+            wl_next = nz ? __builtin_ctzll(nz) : 128;
+            ++target;
+            CHECK_BIT_BUFFER(br_state, 1, goto undoit);
+            {
+              int v = *thiscoef;
+              int add = (GET_BITS(1) && !(v & p1)) ? (v < 0 ? m1 : p1) : 0;
+              *thiscoef = (JCOEF)(v + add);
+            }
+          }
+          /* Preserve the original overrun index on malformed runs. */
+          k = target > Se ? Se + 1 : target;
+        }
+#else
         do {
           thiscoef = *block + jpeg_natural_order[k];
           if (*thiscoef != 0) {
@@ -591,6 +647,7 @@ decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
           }
           k++;
         } while (k <= Se);
+#endif
         if (s) {
           int pos = jpeg_natural_order[k];
           /* Output newly nonzero coefficient */
@@ -607,6 +664,22 @@ decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
        * bit to each already-nonzero coefficient.  A correction bit is 1
        * if the absolute value of the coefficient must be increased.
        */
+#ifdef WL_ZIG
+      if (k<=Se) {
+        while (nz) {
+          k = wl_next;
+          nz &= nz - 1;
+          wl_next = nz ? __builtin_ctzll(nz) : 128;
+          thiscoef = *block + jpeg_natural_order[k];
+          CHECK_BIT_BUFFER(br_state, 1, goto undoit);
+          {
+            int v=*thiscoef;
+            int add=(GET_BITS(1) && !(v & p1)) ? (v<0 ? m1 : p1) : 0;
+            *thiscoef=(JCOEF)(v+add);
+          }
+        }
+      }
+#else
       for (; k <= Se; k++) {
         thiscoef = *block + jpeg_natural_order[k];
         if (*thiscoef != 0) {
@@ -621,6 +694,7 @@ decode_mcu_AC_refine(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
           }
         }
       }
+#endif
       /* Count one block completed in EOB run */
       EOBRUN--;
     }
