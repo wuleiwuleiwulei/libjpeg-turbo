@@ -36,7 +36,14 @@ typedef struct {
 
 typedef my_source_mgr *my_src_ptr;
 
+/* Private AArch64 OpenCV build: allow more sequential entropy blocks
+ * to meet the existing fast path's minimum contiguous input size.
+ * Only for the file-backed workload. No change to memory input. */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define INPUT_BUF_SIZE  (64 * 1024)
+#else
 #define INPUT_BUF_SIZE  4096    /* choose an efficiently fread'able size */
+#endif
 
 
 /*
