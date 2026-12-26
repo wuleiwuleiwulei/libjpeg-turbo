@@ -63,6 +63,11 @@ typedef struct {
   /* Pointers to derived tables to be used for each block within an MCU */
   d_derived_tbl *dc_cur_tbls[D_MAX_BLOCKS_IN_MCU];
   d_derived_tbl *ac_cur_tbls[D_MAX_BLOCKS_IN_MCU];
+#if defined(__aarch64__) && defined(__ARM_NEON) && HUFF_LOOKAHEAD == 8 && BIT_BUF_SIZE == 64
+#define WL_AC_BITS 11
+  unsigned int wl_lut[NUM_HUFF_TBLS][1 << WL_AC_BITS];
+  const unsigned int *wl_cur[D_MAX_BLOCKS_IN_MCU];
+#endif
   /* Whether we care about the DC and AC coefficient values for each block */
   boolean dc_needed[D_MAX_BLOCKS_IN_MCU];
   boolean ac_needed[D_MAX_BLOCKS_IN_MCU];
@@ -83,6 +88,9 @@ start_pass_huff_decoder(j_decompress_ptr cinfo)
   d_derived_tbl **pdtbl;
   jpeg_component_info *compptr;
 
+#ifdef WL_AC_BITS
+  unsigned int built = 0;
+#endif
   /* Check that the scan parameters Ss, Se, Ah/Al are OK for sequential JPEG.
    * This ought to be an error condition, but we make it a warning because
    * there are some baseline files out there with all zeroes in these bytes.
@@ -101,6 +109,32 @@ start_pass_huff_decoder(j_decompress_ptr cinfo)
     jpeg_make_d_derived_tbl(cinfo, TRUE, dctbl, pdtbl);
     pdtbl = (d_derived_tbl **)(entropy->ac_derived_tbls) + actbl;
     jpeg_make_d_derived_tbl(cinfo, FALSE, actbl, pdtbl);
+#ifdef WL_AC_BITS
+    /* For short AC codes fold magnitude, sign and run into one table entry.
+       0 denotes a miss. Keep long codes and ZRL on the existing path. */
+    if (!(built & (1u << actbl))) {
+      unsigned int *tab = entropy->wl_lut[actbl];
+      int ix;
+      for (ix = 0; ix < (1 << WL_AC_BITS); ix++) {
+        int h = (*pdtbl)->lookup[ix >> (WL_AC_BITS - HUFF_LOOKAHEAD)];
+        int len = h >> HUFF_LOOKAHEAD;
+        int size = h & 15;
+        int run = (h >> 4) & 15;
+        unsigned int entry = 0;
+        if (len <= HUFF_LOOKAHEAD && len + size <= WL_AC_BITS) {
+          if (size) {
+            int value = (ix >> (WL_AC_BITS - len - size)) & ((1 << size) - 1);
+            if (value < (1 << (size - 1))) value -= (1 << size) - 1;
+            entry = ((unsigned int)value << 16) | (run << 8) | (len + size);
+          } else if (run == 0) {
+            entry = len;  /* EOB */
+          }
+        }
+        tab[ix] = entry;
+      }
+      built |= 1u << actbl;
+    }
+#endif
     /* Initialize DC predictions to 0 */
     entropy->saved.last_dc_val[ci] = 0;
   }
@@ -112,6 +146,9 @@ start_pass_huff_decoder(j_decompress_ptr cinfo)
     /* Precalculate which table to use for each block */
     entropy->dc_cur_tbls[blkn] = entropy->dc_derived_tbls[compptr->dc_tbl_no];
     entropy->ac_cur_tbls[blkn] = entropy->ac_derived_tbls[compptr->ac_tbl_no];
+#ifdef WL_AC_BITS
+    entropy->wl_cur[blkn] = entropy->wl_lut[compptr->ac_tbl_no];
+#endif
     /* Decide whether we really care about the coefficient values */
     if (compptr->component_needed) {
       entropy->dc_needed[blkn] = TRUE;
@@ -701,6 +738,20 @@ decode_mcu_fast(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
     if (entropy->ac_needed[blkn] && block) {
 
       for (k = 1; k < DCTSIZE2; k++) {
+#ifdef WL_AC_BITS
+        {
+          unsigned int packed;
+          FILL_BIT_BUFFER_FAST
+          packed = entropy->wl_cur[blkn][PEEK_BITS(WL_AC_BITS)];
+          if (packed) {
+            DROP_BITS((int)(packed & 255));
+            if (!(packed >> 16)) break;
+            k += (packed >> 8) & 15;
+            (*block)[jpeg_natural_order[k]] = (JCOEF)((int)((packed >> 16) ^ 32768u) - 32768);
+            continue;
+          }
+        }
+#endif
         HUFF_DECODE_FAST(s, l, actbl);
         r = s >> 4;
         s &= 15;
@@ -720,6 +771,20 @@ decode_mcu_fast(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
     } else {
 
       for (k = 1; k < DCTSIZE2; k++) {
+#ifdef WL_AC_BITS
+        {
+          unsigned int packed;
+          FILL_BIT_BUFFER_FAST
+          packed = entropy->wl_cur[blkn][PEEK_BITS(WL_AC_BITS)];
+          if (packed) {
+            DROP_BITS((int)(packed & 255));
+            if (!(packed >> 16)) break;
+            k += (packed >> 8) & 15;
+
+            continue;
+          }
+        }
+#endif
         HUFF_DECODE_FAST(s, l, actbl);
         r = s >> 4;
         s &= 15;
